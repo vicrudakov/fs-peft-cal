@@ -1,13 +1,12 @@
-import random
 import torch
 import sys
 import numpy as np
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-from transformers import default_data_collator
+from utility_functions import trim_collator
 
 
-def select_obs_random(data, available_train_rows, n, seed):
+def select_obs_random(data, available_train_rows, n, rng):
     """A function for random sampling query strategy for active learning.
 
     Parameters
@@ -18,8 +17,8 @@ def select_obs_random(data, available_train_rows, n, seed):
         List of indices of rows in the training dataset that are available for selection.
     n : int
         Number of observations to select. Must be less than or equal to the length of `available_train_rows`.
-    seed : int, optional
-        Random seed for sampling.
+    rng : random.Random
+        Run-specific random number generator for sampling.
 
     Returns
     -------
@@ -33,16 +32,16 @@ def select_obs_random(data, available_train_rows, n, seed):
     """
 
     if n > len(available_train_rows): sys.exit("The value of n is bigger than the number of available train rows")
-    random.seed(seed)
 
     # Randomly select training rows
-    current_train_rows = random.sample(available_train_rows, n)
+    current_train_rows = rng.sample(available_train_rows, n)
 
     # Get subset for training
     current_train_dataset = data['train_dataset']["train"].select(current_train_rows)
 
     # Get the updated available rows indices
-    available_train_rows = [row for row in available_train_rows if row not in current_train_rows]
+    selected_rows = set(current_train_rows)
+    available_train_rows = [row for row in available_train_rows if row not in selected_rows]
 
     return current_train_rows, current_train_dataset, available_train_rows
 
@@ -83,7 +82,7 @@ def select_obs_entropy(data, available_train_rows, n, model, batch_size):
         data['train_dataset']["train"].select(available_train_rows),
         batch_size=batch_size,
         shuffle=False,
-        collate_fn=default_data_collator,
+        collate_fn=trim_collator,
         num_workers=1,
         pin_memory=True
     )
@@ -114,7 +113,8 @@ def select_obs_entropy(data, available_train_rows, n, model, batch_size):
     current_train_dataset = data['train_dataset']["train"].select(current_train_rows)
 
     # Get the updated available rows indices
-    available_train_rows = [row for row in available_train_rows if row not in current_train_rows]
+    selected_rows = set(current_train_rows)
+    available_train_rows = [row for row in available_train_rows if row not in selected_rows]
 
     return current_train_rows, current_train_dataset, available_train_rows
 
@@ -150,14 +150,15 @@ def select_obs_coreset(data, available_train_rows, n, model, batch_size):
     model.eval()
 
     # Rows that have already been used for training
-    unavailable_train_rows = [i for i in range(len(data['input_ids_train'])) if i not in available_train_rows]
+    available_set = set(available_train_rows)
+    unavailable_train_rows = [i for i in range(len(data['input_ids_train'])) if i not in available_set]
 
     # Set dataloader for all data
     dataloader = DataLoader(
         data['train_dataset']["train"],
         batch_size=batch_size,
         shuffle=False,
-        collate_fn=default_data_collator,
+        collate_fn=trim_collator,
         num_workers=1,
         pin_memory=True
     )
@@ -174,7 +175,7 @@ def select_obs_coreset(data, available_train_rows, n, model, batch_size):
 
             # Get the penultimate representations for just the masked tokens
             mask_indices = batch_inputs["mask_indices1"]
-            penultimate = penultimate[torch.arange(penultimate.shape[0]), mask_indices, :].squeeze().cpu()
+            penultimate = penultimate[torch.arange(penultimate.shape[0]), mask_indices, :].cpu()
             representations.append(penultimate)
 
     # Create tensor for the penultimate representations
@@ -211,7 +212,8 @@ def select_obs_coreset(data, available_train_rows, n, model, batch_size):
     current_train_dataset = data['train_dataset']["train"].select(current_train_rows)
 
     # Get the updated available rows indices
-    available_train_rows = [row for row in available_train_rows if row not in current_train_rows]
+    selected_rows = set(current_train_rows)
+    available_train_rows = [row for row in available_train_rows if row not in selected_rows]
 
     return current_train_rows, current_train_dataset, available_train_rows
 

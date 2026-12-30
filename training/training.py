@@ -2,10 +2,11 @@ import os
 import gc
 import torch
 import json
+import random
 from pathlib import Path
 import pandas as pd
 from loguru import logger
-from transformers import TrainingArguments
+from transformers import TrainingArguments, set_seed
 from adapters import AutoAdapterModel, SeqBnConfig, LoRAConfig, PrefixTuningConfig, AdapterTrainer
 import numpy as np
 from sklearn.metrics import classification_report
@@ -15,7 +16,7 @@ from al_functions import select_obs
 from data_functions import prepare_experiment_files
 from cl_functions import ReplayAdapterTrainer
 from pet_functions import PEThead
-from utility_functions import read_config
+from utility_functions import read_config, trim_collator
 
 warnings.simplefilter(action='ignore', category=FutureWarning)
 os.environ["TOKENIZERS_PARALLELISM"] = "true"
@@ -57,7 +58,10 @@ def evaluate_model(model, data, output_dir):
     # Make forward pass and get predictions for all observations
     for i in tqdm(range(len(data['input_ids_test'])), desc='Predicting labels for test data'):
         with torch.no_grad():
-            inputs = {key.replace('_test', ''): data[key][i] for key in data.keys()
+            length = int(data['attention_mask_test'][i].sum().item())
+            inputs = {key.replace('_test', ''): (data[key][i][:length] if key in ['input_ids_test', 'attention_mask_test']
+                                                 else data[key][i])
+                      for key in data.keys()
                       if key in ['input_ids_test', 'attention_mask_test'] or 'mask_indices_test' in key}
             res = model(**inputs)[0]
             preds[i] = np.argmax(res.cpu().detach().numpy(), axis=1)[0]
@@ -96,6 +100,7 @@ def run_peft_module_training(experiment, config, data, device, peft_module_name=
     for run in range(1, config['training']['run_number'] + 1):
         logger.debug(f'Training run: {run}')
         logger.debug(f'Started training')
+        run_seed = int(1895 * run)
 
         # Set PEFT module configuration
         arch = config['parameter_efficient_fine_tuning']['architecture']
@@ -107,32 +112,33 @@ def run_peft_module_training(experiment, config, data, device, peft_module_name=
         if arch == "prefix":
             config_peft_module = PrefixTuningConfig(prefix_length=config['parameter_efficient_fine_tuning']['prefix_len'])
 
-        # Set model configuration
+        # Set model configuration, seeding before the PEFT module and the PET head are initialized
+        set_seed(run_seed)
         model = AutoAdapterModel.from_pretrained(config['training']['model'])
-        model.add_adapter(peft_module_name, config=config_peft_module)
         model.register_custom_head("PEThead", PEThead)
+        model.add_adapter(peft_module_name, config=config_peft_module)
         model.add_custom_head(head_type="PEThead", head_name=peft_module_name, id2tokenid=data['id2tokenid'])
         model.train_adapter(peft_module_name)
+
+        # Run-specific random number generator for the initial pool and random sampling
+        data_rng = random.Random(run_seed)
 
         # Set active learning configuration
         al_iterations = config['active_learning']['al_iteration_number']
         al_strategy = config['active_learning']['strategy']
         selection_kwargs = {}
         if al_strategy == "random":
-            selection_kwargs["seed"] = 42
-        elif al_strategy == "entropy":
+            selection_kwargs["rng"] = data_rng
+        elif al_strategy in ["entropy", "coreset"]:
             selection_kwargs["model"] = model
-            selection_kwargs["batch_size"] = config['training']['per_device_train_batch_size']
-        elif al_strategy == "coreset":
-            selection_kwargs["model"] = model
-            selection_kwargs["batch_size"] = config['training']['per_device_train_batch_size']
+            selection_kwargs["batch_size"] = config['training'].get('selection_batch_size', 64)
         available_train_rows = list(range(0, len(data['train_dataset']["train"])))
 
         # Set trainer configuration
         output_dir = experiment / config['training']['output_dir'] / f"run_{run}"
         cl_method = config['continual_learning']['method']
         training_args = TrainingArguments(
-            seed=int(1895 * run),
+            seed=run_seed,
             full_determinism=True,
             learning_rate=config['training']['learning_rate'],
             num_train_epochs=config['training']['num_train_epochs'],
@@ -150,7 +156,8 @@ def run_peft_module_training(experiment, config, data, device, peft_module_name=
         if cl_method == "none":
             trainer = AdapterTrainer(
                 model=model,
-                args=training_args
+                args=training_args,
+                data_collator=trim_collator
             )
         else:
             trainer = ReplayAdapterTrainer(
@@ -158,12 +165,10 @@ def run_peft_module_training(experiment, config, data, device, peft_module_name=
                 alpha=config['continual_learning']['alpha'],
                 beta=config['continual_learning']['beta'],
                 replay_size=int(len(data['train_dataset']["train"]) * config['continual_learning']['replay_size_fraction']),
-                kernel_width=config['continual_learning']['kernel_width'],
-                l=config['continual_learning']['l'],
-                c=int(len(data['train_dataset']["train"]) * config['continual_learning']['c_fraction']),
-                seed=int(1895 * run),
+                seed=run_seed,
                 model=model,
-                args=training_args
+                args=training_args,
+                data_collator=trim_collator
             )
 
         # Initialize events for timing
@@ -185,7 +190,7 @@ def run_peft_module_training(experiment, config, data, device, peft_module_name=
                     data=data,
                     available_train_rows=available_train_rows,
                     n=int(len(data['train_dataset']["train"]) * config['active_learning']['start_dataset_fraction']),
-                    **{"seed": 42}
+                    **{"rng": data_rng}
                 )
             else:
                 current_train_rows, current_train_dataset, available_train_rows = select_obs(
@@ -209,10 +214,20 @@ def run_peft_module_training(experiment, config, data, device, peft_module_name=
 
             start_event.record()
 
-            # Prepare the replay batch before training if training with continual learning
-            if cl_method != "none":
-                logger.debug(f'Started preparing replay batch for AL iteration {al_iter}')
-                trainer.prepare_replay_batch(model, device)
+            # Re-initialize the PEFT module and the PET head if training without continual learning, such that the model
+            # is trained from its pre-trained state (after selection, which uses the model of the previous iteration)
+            if cl_method == "none" and al_iter > 0:
+                logger.debug(f'Started re-initializing PEFT module for AL iteration {al_iter}')
+                set_seed(run_seed)
+                model.add_adapter(peft_module_name, config=config_peft_module, overwrite_ok=True)
+                model.add_custom_head(head_type="PEThead", head_name=peft_module_name, overwrite_ok=True,
+                                      id2tokenid=data['id2tokenid'])
+                model.train_adapter(peft_module_name)
+                model.to(device)
+
+            # Reset optimizer and learning rate scheduler for the AL iteration
+            trainer.optimizer = None
+            trainer.lr_scheduler = None
 
             # Run PEFT module training for current iteration
             logger.debug(f'Started training for AL iteration {al_iter}, current train size: {len(current_train_dataset)}')

@@ -2,6 +2,7 @@ import yaml
 import sys
 from pathlib import Path
 from loguru import logger
+from transformers import default_data_collator
 
 def encode_batch(batch, tokenizer, max_length):
     """A function to tokenize batches of text data.
@@ -73,6 +74,39 @@ def extend_attention_mask(target_list, pattern_length, extend_to=512):
     copied_list.extend([0] * (extend_to - len(copied_list)))
     return copied_list
 
+def trim_batch(batch):
+    """A function to remove right padding from a collated batch, keeping only the length of its longest sequence.
+
+    Parameters
+    ----------
+    batch : dict[str, torch.Tensor]
+        A collated batch containing at least 'input_ids' and 'attention_mask' of shape (batch_size, 512).
+
+    Returns
+    -------
+    dict[str, torch.Tensor]
+        The same batch with 'input_ids' and 'attention_mask' cut to the longest sequence in the batch.
+    """
+    max_len = int(batch["attention_mask"].sum(dim=1).max().item())
+    batch["input_ids"] = batch["input_ids"][:, :max_len]
+    batch["attention_mask"] = batch["attention_mask"][:, :max_len]
+    return batch
+
+def trim_collator(features):
+    """A collate function applying `default_data_collator` followed by `trim_batch`.
+
+    Parameters
+    ----------
+    features : list of dict
+        Observations of a dataset with tensors of fixed length 512.
+
+    Returns
+    -------
+    dict[str, torch.Tensor]
+        The collated batch trimmed to the longest sequence in it.
+    """
+    return trim_batch(default_data_collator(features))
+
 def read_config(path):
     """A function to load and validate the experiment configuration from a YAML file.
 
@@ -93,6 +127,6 @@ def read_config(path):
         sys.exit("Parameter-efficient fine-tuning parameters incorrectly specified in configuration file")
     if config['active_learning']['strategy'] not in ["random", "entropy", "coreset"]:
         sys.exit("Active learning parameters incorrectly specified in configuration file")
-    if config['continual_learning']['method'] not in ["der", "sd", "sds2", "none"]:
+    if config['continual_learning']['method'] not in ["der", "sd", "none"]:
         sys.exit("Continual learning parameters incorrectly specified in configuration file")
     return config
